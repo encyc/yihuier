@@ -61,6 +61,7 @@ export default withMermaid(defineConfig({
             { text: '模块索引', link: '/guide/modules/index' },
             { text: 'EDA 模块', link: '/guide/modules/eda' },
             { text: '数据预处理', link: '/guide/modules/data-processing' },
+            { text: '特征工程', link: '/guide/modules/feature-engineering' },
             { text: '分箱模块', link: '/guide/modules/binning' },
             { text: '变量选择', link: '/guide/modules/var-select' },
             { text: '模型评估', link: '/guide/modules/model-evaluation' },

@@ -25,6 +25,7 @@ yh = Yihuier(data, target='dlq_flag')
 - `target` (str): 目标变量名
 - `eda_module` (EDAModule): 数据探索模块
 - `dp_module` (DataProcessingModule): 数据预处理模块
+- `fe_module` (FeatureEngineeringModule): 特征工程模块
 - `cluster_module` (ClusterModule): 聚类分析模块
 - `binning_module` (BinningModule): 分箱模块
 - `var_select_module` (VarSelectModule): 变量选择模块
@@ -150,6 +151,84 @@ yh.data = yh.dp_module.target_missing_delete()
 ```
 
 **返回**: `pd.DataFrame` - 删除后的数据集
+
+---
+
+## 特征工程模块
+
+### FeatureEngineeringModule
+
+特征工程模块，提供交叉特征、数学变换、缺失指示符、批量交叉等功能。
+
+```python
+fe = yh.fe_module
+```
+
+#### gen_ratio(num, den, name)
+
+比率特征 `num / den`，分母为 0 时结果为 NaN。
+
+```python
+yh.data = fe.gen_ratio('debt', 'income', name='dti')
+```
+
+#### gen_sum(cols, name)
+
+多列求和。
+
+```python
+yh.data = fe.gen_sum(['mortgage', 'auto_loan'], name='total_debt')
+```
+
+#### gen_diff(a, b, name)
+
+差分特征 `a - b`。
+
+```python
+yh.data = fe.gen_diff('credit_limit', 'balance', name='available')
+```
+
+#### gen_cross(a, b, op, name)
+
+通用四则运算。`op` 支持 `'+', '-', '*', '/'`。
+
+```python
+yh.data = fe.gen_cross('price', 'quantity', '*', 'revenue')
+```
+
+#### gen_transform(col, method, name)
+
+数学变换。`method` 支持 `'log', 'log1p', 'sqrt', 'square', 'abs', 'reciprocal'`。
+
+```python
+yh.data = fe.gen_transform('income', method='log1p', name='income_log')
+```
+
+> 非正值（如 log 对 0/负数）自动转为 NaN。
+
+#### gen_missing_flag(cols, prefix='miss_')
+
+对每列生成独立的 0/1 缺失指示符。应在 `fillna` 之前调用。
+
+```python
+yh.data = fe.gen_missing_flag(['income', 'age'])
+# → 新增 miss_income、miss_age 两列
+```
+
+#### batch_cross(col_list, ops=['/', '-'], iv_threshold=0.02, max_features=50, prefix='fe_')
+
+批量两两交叉 + IV 预筛。自动生成候选特征，用 IV 过滤后保留有区分力的特征。
+
+```python
+yh.data = fe.batch_cross(
+    col_list=['income', 'debt', 'balance'],
+    ops=['/', '-'],
+    iv_threshold=0.02,
+    max_features=50
+)
+```
+
+> 详见 [特征工程模块文档](modules/feature-engineering.md)。
 
 ---
 
