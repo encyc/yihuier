@@ -5,6 +5,91 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-08-14
+
+本次是一次**正确性修复版本**：修掉 8 个实测缺陷 + 12 个同族缺陷。
+其中多个属于「结果错误但没有任何报错」，强烈建议所有使用者升级。
+
+> ⚠️ **行为变更**（见文末「不兼容变更」）：`cal_scale` 的 B 值、`woe_transform`
+> 的未命中处理、`score_transform` 的入参约定都有变化，升级前请阅读。
+
+### 修复（P0：会导致结果错误且无报错）
+
+- **`score_df_concat` 系数按位置配对**：`woe_df.col.unique()` 是"所有被分箱的变量"，
+  `model.coef_[0]` 是"最终入模变量"，两者顺序与长度通常都不同。原实现按位置
+  `zip`，长度不等时抛 `ValueError`，**长度相等时静默配错系数**。
+  现改为按变量名对齐；已分箱但未入模的变量得分留空并告警。
+- **`cal_scale` 的 PDO 完全失效**：分母 `ln(odds)-ln(2·odds)` 恒等于 `-ln2`、
+  分子写死 20，导致 `B` 恒为 `-28.85`，与 PDO 无关。分数跨度被锁死，
+  相邻十分位只差 3~4 分，业务无法使用。现改为标准公式 `B = -PDO/ln2`。
+- **`min_bin`/`max_bin` 存的是箱内观测极值，不是分箱切点**：`pd.cut` 的真实切点
+  被丢掉，相邻箱之间出现空隙，落在空隙里的样本**不命中任何箱、WOE 被静默赋 0**。
+  现新增 `lower_bound`/`upper_bound`/`lower_closed`/`upper_closed`/`bin_kind`
+  五列输出真实切点，`woe_transform` 按切点做区间匹配。
+
+### 修复（P1）
+
+- **`woe_transform` 用位置索引切 Series**：`x[np.where(...)[0]]` 走的是标签索引，
+  `index` 不连续（如先过滤样本再建模，最自然的用法）时抛 `KeyError`。
+  现统一走布尔掩码。
+- **`np.in1d` 按值匹配导致共享边界值归错箱**：整数型变量（年龄、期数）且切点落在
+  整数上时必然触发。现改用区间语义 + 开闭性。
+- **缺失值必然漏出分箱**：`groupby(pd.cut(...))` 会丢掉 NaN 行，缺失样本既不入箱
+  也拿不到 WOE。现缺失值显式成 `MISSING` 箱，未命中值返回 NaN 并告警。
+
+### 修复（P2）
+
+- **`binning_num` 的 `cart` 方法**：实现被注释但 docstring 仍宣称支持，传入后抛
+  `UnboundLocalError: cannot access local variable 'bucket'`。现恢复实现并强制遵守
+  `max_bin`；未知方法给明确 `ValueError`。
+- **`binning_num` 的 `monotonic` 方法**：唯一值少时 `qcut` 抛
+  `Bin edges must be unique`；`spearmanr` 返回 NaN 时判断反了会提前退出。
+  现箱数上限受唯一值数量约束，单值变量给明确报错。
+
+### 修复（举一反三，同族缺陷）
+
+- **`woe_df_concat` 用 `df.columns.values[0]` 猜变量名**：只做 `binning_cate` 时
+  `col` 列取到 `'min_bin'`，整个类别变量随后被映射成 0（静默）。
+- **`bin_df` 整体覆盖**："先 num 后 cate"（README 的调用顺序）会丢掉数值分箱结果。
+  现按变量名合并。
+- **`var_stable` 用 `score_col` 给变量分箱**：变量与分数量纲不同，结果恒为空表。
+- **`score_psi` 用 `inner` merge** 丢掉只在单侧出现的分数箱，PSI 被系统性低估；
+  零占比还会算出 `inf`。
+- **`calculate_psi` 静默丢弃越界样本**：`np.histogram` 会丢掉落在基准分箱外的点，
+  实测实际分布右移 100 分时 5000 个对比样本只剩 2381 个（漏 52%），
+  PSI 严重低估，监控形同虚设。现首尾分箱拉到 ±inf。
+- **空箱产生静默错值**：ChiMerge 的哨兵切点 `10e10` 造出 `total=0` 的空箱，
+  空箱 WOE 恒为 0。现剔除空箱并只保留值域内的切点。
+- **`select_xgboost` 忽略 `imp_num`**：传 `imp_num=3` 仍返回全部变量
+  （`select_rf` 行为正确，两者不一致）。
+- **`score_info` 默认参数是 `None`**：不传 `x/y/step` 抛 `TypeError`。
+  现从数据推导默认值。
+- **`const_delete` 会删掉目标变量**：二分类 target 唯一值占比天然很低，
+  会被当常变量删掉。现永不删 target。
+- **`date_var_shift_binary` 的 `replace` 语义反了**：`replace=True` 反而保留原列。
+- **`rule_verify` 往调用方 df 里塞 `result` 列**；**`score_transform` 把所有
+  非 target 列清成 0**。现都不修改入参。
+
+### 测试
+
+- 新增 47 个回归测试，逐条锁定上述缺陷：
+  `tests/test_binning_regression.py`、`tests/test_scorecard_regression.py`、
+  `tests/test_round2_regression.py`
+- 全量 `152 passed`
+
+### 不兼容变更
+
+1. **`cal_scale` 的 `B` 值变了**：从恒定 `-28.85` 变为 `-PDO/ln2`。
+   依赖旧分数绝对值的 cut-off 阈值必须重新标定。
+2. **`woe_transform` 对未命中任何分箱的取值返回 `NaN` 并告警**，不再静默返回 0。
+   若下游必须拿到数字，请先处理缺失/异常值。
+3. **`score_transform` 的入参必须是原始取值**（不是 WOE 值），
+   因为分箱区间是按原始取值定义的。
+4. **`woe_result_df` 新增 5 列**（`lower_bound`/`upper_bound`/`lower_closed`/
+   `upper_closed`/`bin_kind`），缺失值会多出一个 `MISSING` 箱。
+   `min_bin`/`max_bin` 保留原语义以兼容旧代码，但**不应再用于上线口径**。
+5. **`score_df_concat` 对未入模的已分箱变量给 `NaN` 分**（原来借用别人的系数）。
+
 ## [0.4.0] - 2026-07-14
 
 ### 新增
