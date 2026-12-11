@@ -48,7 +48,8 @@ class VarSelectModule:
         xg_fea_imp_rank = (
             xg_fea_imp.sort_values("imp", ascending=False).reset_index(drop=True).iloc[:imp_num, :]
         )
-        xg_select_col = list(xg_fea_imp.col)
+        # imp_num 指定时，筛选出的变量应是 Top-N，而不是全部变量
+        xg_select_col = list(xg_fea_imp_rank.col)
 
         self.xg_fea_imp = xg_fea_imp
 
@@ -193,53 +194,52 @@ class VarSelectModule:
         """
         df: 数据集
         col_list: 变量list
-        iv_rank: 变量的IV的list
         threshold: corr的筛选阈值
 
         return: 考虑了IV的大小之后，筛选出来的变量list
         """
 
-        global iv_rank
-
         def up_triangle(df, col_list, iv_rank, threshold=0.5):
             """
-            like above
+            逐对消除高相关变量，保留 IV 更高的那个。
+
+            原实现有两个坑：
+            1. 边遍历边 `list_corr.remove(...)`，会跳过刚被移动到的元素；
+            2. 两个分支都删 `row`，`iv_col > iv_row` 的语义完全没生效。
+            这里改成"每轮找出相关最高的一对，删 IV 较低者"，直到没有超阈值的对。
             """
-            # initial
-            list_corr = col_list[:]
-            # 计算变量之间的corr并存表
-            corr_df = df.loc[:, col_list].corr()
-            # 遍历corr_df的所有corr
-            for col in list_corr:
-                for row in list_corr:
-                    corr = corr_df.loc[row, col]
-                    if iv_rank is not None:
-                        # 记录横纵变量的iv
-                        iv_col = (iv_rank[iv_rank["col"] == col]["iv"]).values
-                        iv_row = (iv_rank[iv_rank["col"] == row]["iv"]).values
-                    # elif fea_imp is not None:
-                    #     # 记录横纵变量的iv
-                    #     coll = (fea_imp[fea_imp['col'] == col]['imp']).values
-                    #     roww = (fea_imp[fea_imp['col'] == row]['imp']).values
-                    # 判断
-                    if corr > threshold and col != row:
-                        if iv_col > iv_row:
-                            list_corr.remove(row)
-                            # print('delete %s %s > %s' %(row,iv_col,iv_row))
-                        elif iv_col <= iv_row:
-                            list_corr.remove(row)
-                            # print('delete %s %s > %s' %(row,iv_col,iv_row))
-                            break  # 如果删除了row，则没办法继续for循环，所以要break
-            return list_corr
+            remaining = list(col_list)
+            if len(remaining) < 2:
+                return remaining
+            iv_lookup = {}
+            if iv_rank is not None:
+                iv_lookup = dict(zip(iv_rank["col"], iv_rank["iv"], strict=False))
+
+            while True:
+                corr_df = df.loc[:, remaining].corr().abs()
+                worst_col, worst_row, worst_corr = None, None, threshold
+                for i, col in enumerate(remaining):
+                    for row in remaining[i + 1 :]:
+                        corr = corr_df.loc[row, col]
+                        if not np.isnan(corr) and corr >= worst_corr and corr > threshold:
+                            if worst_col is None or corr > worst_corr:
+                                worst_col, worst_row, worst_corr = col, row, corr
+                if worst_col is None:
+                    return remaining
+                iv_col = iv_lookup.get(worst_col, np.nan)
+                iv_row = iv_lookup.get(worst_row, np.nan)
+                # 删 IV 较低的那个；IV 缺失时删后出现的那一个
+                if np.isnan(iv_col) or np.isnan(iv_row):
+                    drop = worst_row
+                else:
+                    drop = worst_row if iv_row < iv_col else worst_col
+                remaining.remove(drop)
 
         df = self.yihuier_instance.data.copy()
 
         if self.yihuier_instance.binning_module.iv_df is not None:
-            print(self.yihuier_instance.binning_module.iv_df)
-            iv_rank = (
-                self.yihuier_instance.binning_module.iv_df
-            )  # .sort_values(by='iv',ascending=False)
-        elif self.yihuier_instance.binning_module.iv_df is None:
+            iv_rank = self.yihuier_instance.binning_module.iv_df
+        else:
             iv_rank = self.yihuier_instance.binning_module.iv_num(
                 col_list, max_bin=20, min_binpct=0, method="freq"
             )

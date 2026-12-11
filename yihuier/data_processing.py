@@ -197,6 +197,11 @@ class DataProcessingModule:
         # 找到唯一值比例低于阈值的列（即常变量/同值化严重的列）
         const_columns = unique_ratio[unique_ratio < threshold].index
 
+        # 目标变量永远不能被当常变量删掉：二分类 target 的唯一值占比天然很低
+        target = self.yihuier_instance.target
+        if target is not None and target in const_columns:
+            const_columns = const_columns.drop(target)
+
         # 删除常变量/同值化处理后的数据集
         data_after_const_delete = self.yihuier_instance.data.drop(columns=const_columns)
 
@@ -241,8 +246,8 @@ class DataProcessingModule:
         for col in col_list:
             data[col + "_binary"] = 0
             data.loc[~data[col].isnull(), col + "_binary"] = 1
-            if not replace:
-                # 如果需要保留原始日期变量，可以选择删除原始日期列
+            if replace:
+                # replace=True 表示用二进制列替换原始日期列
                 data.drop(columns=[col], inplace=True)
                 data.reset_index(drop=True, inplace=True)
         return data

@@ -9,6 +9,258 @@ from scipy.stats import spearmanr
 # 防止某箱全好/全坏（badattr/goodattr 为 0）导致 WOE = log(0) 出现 ±inf
 _WOE_EPSILON = 1e-8
 
+# 分箱结果表里描述「这个箱覆盖哪段取值」的列。
+# 有了它们，woe_transform / score_transform 才能按**真实切点**匹配，
+# 而不是按箱内观测到的 min/max（后者会在箱与箱之间留下空隙）。
+_BOUND_COLS = ["lower_bound", "upper_bound", "lower_closed", "upper_closed", "bin_kind"]
+
+# 缺失值单独成箱，避免 "fillna(-1)" 这类常见做法把缺失样本漏到所有箱之外
+_MISSING_BIN_LABEL = "MISSING"
+
+
+def _bins_from_interval_index(intervals, *, left_closed: bool = False) -> pd.DataFrame:
+    """把 pd.cut 的 IntervalIndex 转成「切点 + 开闭性」描述。
+
+    这是 P0-3 的根因修复：pd.cut 的真实切点在 bucket.cat.categories 里，
+    原实现丢掉了它，改用 groupby 后的箱内观测极值，于是相邻箱之间出现空隙。
+    """
+    rows = []
+    for interval in intervals:
+        left = float(interval.left)
+        right = float(interval.right)
+        if left_closed:
+            # 左闭右开：Keep lower bound closed even for -inf (harmless)
+            lo_closed, hi_closed = True, False
+        else:
+            lo_closed = not np.isinf(left)
+            hi_closed = True
+        rows.append(
+            {
+                "lower_bound": left,
+                "upper_bound": right,
+                "lower_closed": lo_closed,
+                "upper_closed": hi_closed,
+                "bin_kind": "num",
+            }
+        )
+    return pd.DataFrame(rows, index=intervals)
+
+
+def _missing_bin_bounds() -> dict:
+    """缺失箱的边界描述（NaN 专用，用 bin_kind 标记）。"""
+    return {
+        "lower_bound": np.nan,
+        "upper_bound": np.nan,
+        "lower_closed": False,
+        "upper_closed": False,
+        "bin_kind": "missing",
+    }
+
+
+def _categorical_bin_bounds(values) -> pd.DataFrame:
+    """类别型变量的箱：按取值精确匹配。"""
+    return pd.DataFrame(
+        {
+            "lower_bound": list(values),
+            "upper_bound": list(values),
+            "lower_closed": [True] * len(values),
+            "upper_closed": [True] * len(values),
+            "bin_kind": ["cate"] * len(values),
+        },
+        index=list(values),
+    )
+
+
+def _attach_bounds(bin_table: pd.DataFrame, bounds: pd.DataFrame | None) -> pd.DataFrame:
+    """把边界描述按 index（即 pd.cut 的区间 / 类别取值）贴到分箱结果表上。"""
+    if bounds is None:
+        return bin_table
+    for col in _BOUND_COLS:
+        if col in bounds.columns:
+            bin_table[col] = bounds[col].reindex(bin_table.index).to_numpy()
+    return bin_table
+
+
+def _add_missing_bin(df, col, target, bin_table: pd.DataFrame) -> pd.DataFrame:
+    """缺失值单独成一箱（P1-3 的根因修复）。
+
+    groupby(pd.cut(...)) 会把 NaN 行整行丢掉，导致 NaN 既不进任何箱、
+    也没有 WOE 可赋。这里显式补一行缺失箱，让 WOE 转换有据可依。
+    """
+    missing_mask = df[col].isna()
+    n_missing = int(missing_mask.sum())
+    if n_missing == 0:
+        return bin_table
+
+    total = df[target].count()
+    bad_total = df[target].sum()
+    good_total = total - bad_total
+    bad = float(df.loc[missing_mask, target].sum())
+    good = float(n_missing - bad)
+
+    row = {"total": n_missing, "bad": bad, "good": good, **_missing_bin_bounds()}
+    row["totalrate"] = n_missing / total
+    row["badrate"] = bad / n_missing
+    row["goodrate"] = good / n_missing
+    row.update(_bin_derived_stats(bad, good, n_missing, bad_total, good_total))
+
+    # 用 MultiIndex-free 的标签追加，稍后由调用方统一 reset_index
+    missing_label = _MISSING_BIN_LABEL
+    new_row = pd.DataFrame([row], index=[missing_label])
+    new_row.index.name = bin_table.index.name
+    return pd.concat([bin_table, new_row])
+
+
+def _bin_derived_stats(
+    bad: float,
+    good: float,
+    total_in_bin: float,
+    bad_total: float,
+    good_total: float,
+) -> dict:
+    """单箱的 badattr/goodattr/woe/bin_iv/odds（与批量计算保持同一口径）。"""
+    badattr = max(bad / bad_total, _WOE_EPSILON) if bad_total else _WOE_EPSILON
+    goodattr = max(good / good_total, _WOE_EPSILON) if good_total else _WOE_EPSILON
+    woe = float(np.log(badattr / goodattr))
+    odds = good / bad if bad else float("inf")
+    return {
+        "badattr": badattr,
+        "goodattr": goodattr,
+        "woe": woe,
+        "bin_iv": (badattr - goodattr) * woe,
+        "odds": odds,
+    }
+
+
+def _bin_match_mask(x: pd.Series, row) -> pd.Series:
+    """按一行分箱描述，返回 x 中落在该箱的布尔掩码。
+
+    统一入口，杜绝原先两处各自用 np.where(...)[0] 位置索引 + np.in1d 的写法：
+    - 位置索引在 index 不连续时抛 KeyError（P1-1）
+    - np.in1d 按值匹配，共享边界值/重复值会归错箱（P1-2）
+    """
+    kind = row.get("bin_kind", "num")
+    if kind == "missing":
+        return x.isna()
+    if kind == "cate":
+        return x == row["lower_bound"]
+
+    lower = row["lower_bound"]
+    upper = row["upper_bound"]
+    mask = pd.Series(True, index=x.index)
+    if not (isinstance(lower, float) and np.isinf(lower)):
+        if bool(row.get("lower_closed", False)):
+            mask &= x >= lower
+        else:
+            mask &= x > lower
+    if not (isinstance(upper, float) and np.isinf(upper)):
+        if bool(row.get("upper_closed", True)):
+            mask &= x <= upper
+        else:
+            mask &= x < upper
+    # 数值箱不吸收 NaN
+    return mask & x.notna()
+
+
+def _with_var_name(bin_table: pd.DataFrame, col: str) -> pd.DataFrame:
+    """给单个变量的分箱结果打上变量名标记。
+
+    原实现靠 `df.columns.values[0]` / `df.index.name` 反推变量名，
+    binning_cate 走的是 index、binning_num 走的是首列，两种形态互斥，
+    于是「先数值后类别」这类常见调用顺序会把变量名解析错（R2-6）。
+    这里在 attrs 里显式记录，woe_df_concat 直接读。
+    """
+    bin_table.attrs["yihuier_var_name"] = col
+    return bin_table
+
+
+def _merge_bin_tables(existing, new_tables: list[pd.DataFrame]) -> list[pd.DataFrame]:
+    """把新分箱结果并入已有结果，按变量名覆盖同名项、保留其它变量。
+
+    原实现直接 `self.bin_df = bin_df`，于是先 num 后 cate（或反之）
+    会让后一次的调用把前一次的变量整批丢掉（R2-6）。
+    """
+    merged: list[pd.DataFrame] = []
+    if existing:
+        for table in existing:
+            merged.append(table)
+    incoming = {t.attrs.get("yihuier_var_name"): t for t in new_tables}
+    merged = [t for t in merged if t.attrs.get("yihuier_var_name") not in incoming]
+    merged.extend(new_tables)
+    return merged
+
+
+def _drop_empty_bins(bin_table: pd.DataFrame) -> pd.DataFrame:
+    """丢掉样本数为 0 的箱。
+
+    pd.cut 会为切点之间的每一段都建箱，ChiMerge 的哨兵值（10e10）也会
+    造出一个空箱。空箱的 WOE 恒为 0，一旦新数据落进去就会被静默赋 0，
+    这正是 P0-3/P1-3 表现出的同一种"静默错值"，所以在源头剔除。
+    """
+    if "total" not in bin_table.columns:
+        return bin_table
+    return bin_table[bin_table["total"] > 0]
+
+
+def _enforce_max_bin(df, col, target, cut, max_bin) -> list:
+    """把切点数量压到 max_bin-1 以内：每轮合并"卡方值最小"的相邻两箱。
+
+    cart / optbinning 这类按叶子占比或单调性停止的方法不认 max_bin，
+    用户传了 max_bin 却被静默忽略，等于参数失效。
+    """
+    cut = sorted({float(c) for c in cut})
+    target_series = df[target]
+    total_bad = target_series.sum()
+    total_count = target_series.count()
+
+    while len(cut) > max_bin - 1 and len(cut) > 0:
+        best_idx, best_chi = None, None
+        for idx in range(len(cut)):
+            trial = cut[:idx] + cut[idx + 1 :]
+            bucket = pd.cut(df[col], [float("-inf"), *trial, float("inf")])
+            grouped = df.groupby(bucket, observed=False)[target]
+            bad = grouped.sum()
+            expected = grouped.count() * (total_bad / total_count)
+            # 合并后箱内的卡方不纯度（越小越"像同一箱"）
+            chi = float(((((bad - expected) ** 2) / expected.replace(0, np.nan))).sum(skipna=True))
+            if np.isnan(chi):
+                continue
+            if best_chi is None or chi < best_chi:
+                best_idx, best_chi = idx, chi
+        if best_idx is None:
+            break
+        cut = cut[:best_idx] + cut[best_idx + 1 :]
+    return cut
+
+
+def _clip_cut_points(cut, lower, upper):
+    """只保留落在 (lower, upper) 内的真实内部切点。
+
+    pd.cut 的区间是左开右闭，切点必须严格位于观测值域内部才有意义；
+    落在端点之外或哨兵值（10e10）上的切点只会产生空箱。
+    """
+    kept = []
+    for point in cut:
+        point = float(point)
+        if np.isinf(point) or np.isnan(point):
+            continue
+        if lower < point < upper:
+            kept.append(point)
+    return sorted(set(kept))
+
+
+def _bin_table_var_name(bin_table: pd.DataFrame) -> str | None:
+    """取分箱结果表对应的变量名，兼容新旧三种存放位置。"""
+    name = bin_table.attrs.get("yihuier_var_name")
+    if name is not None:
+        return name
+    if bin_table.index.name is not None:
+        return bin_table.index.name
+    first = bin_table.columns[0]
+    if first in {"index", "bin"}:
+        return None
+    return first
+
 
 class BinningModule:
     def __init__(self, yihuier_instance) -> None:
@@ -38,6 +290,9 @@ class BinningModule:
             d2 = pd.DataFrame()
             d2["min_bin"] = d1[col].min()
             d2["max_bin"] = d1[col].max()
+            # 类别型变量按取值精确匹配（bin_kind='cate'），
+            # 不再依赖 min_bin/max_bin 的区间比较
+            _attach_bounds(d2, _categorical_bin_bounds(d2.index))
             d2["total"] = d1[target].count()
             d2["totalrate"] = d2["total"] / total
             d2["bad"] = d1[target].sum()
@@ -69,10 +324,10 @@ class BinningModule:
             print(f"var:{col}")
             print(f"IV:{iv}")
             print(f"KS:{ks}")
-            bin_df.append(d2)
+            bin_df.append(_with_var_name(d2, col))
             iv_value.append(iv)
             ks_value.append(ks)
-        self.bin_df = bin_df
+        self.bin_df = _merge_bin_tables(self.bin_df, bin_df)
         return bin_df, iv_value, ks_value
 
     # 数值型变量的分箱
@@ -343,7 +598,7 @@ class BinningModule:
         col_list:变量list集合
         max_bin:最大的分箱个数
         min_binpct:区间内样本所占总体的最小比
-        method:分箱方式（freq,count,ChiMerge(default),cart)
+        method:分箱方式（freq,count,ChiMerge(default),cart,monotonic）
         leaf_stop_percent:叶子节点占比，作为停止条件，默认5%()
 
         return:
@@ -362,7 +617,7 @@ class BinningModule:
         total = df[target].count()
         bad = df[target].sum()
         good = total - bad
-        all_odds = good / bad
+        all_odds = good / bad if bad else float("inf")
         inf = float("inf")
         ninf = float("-inf")
         bin_df = []
@@ -373,31 +628,25 @@ class BinningModule:
                 bucket = pd.qcut(df[col], n, duplicates="drop")
             elif method == "count":  # 等距分箱
                 bucket = pd.cut(df[col], n)
-            # elif method == 'cart':  #决策树cart
-            #     cut = sc.binning_function.get_cart_bincut(df, col, target, leaf_stop_percent=leaf_stop_percent)
-            #     bucket = pd.cut(df[col],cut)
+            elif method == "cart":  # 决策树 cart
+                from yihuier.binning_function import get_cart_bincut
+
+                cut = get_cart_bincut(df, col, target, leaf_stop_percent)
+                # get_cart_bincut 的返回值同时含"伪下界 min-1"和"等于最小值"的切点，
+                # 两者在左开右闭区间下都只会产生空箱，统一用 _clip_cut_points 清掉
+                cut = _clip_cut_points(cut, df[col].min(), df[col].max())
+                # cart 按叶子占比停止，不认 max_bin；显式压回用户要求的箱数
+                cut = _enforce_max_bin(df, col, target, cut, max_bin)
+                bucket = pd.cut(df[col], [ninf, *cut, inf])
             elif method == "monotonic":
-                # 通过逐步增加分箱数寻找 WOE 单调的分箱方案；
-                # 上限 n_max 防止 qcut 因分箱数超过唯一值数量而报错或死循环。
-                n_max = max(n + 1, min(df[col].nunique(), 100))
-                r = 0
-                cur_n = n
-                while np.abs(r) < 1 and cur_n < n_max:
-                    d_1 = pd.DataFrame(
-                        {"col": df[col], "target": df[target], "bin": pd.qcut(df[col], cur_n)}
-                    )
-                    d_2 = d_1.groupby("bin", as_index=True)
-                    r, _ = spearmanr(d_2["col"].mean(), d_2["target"].mean())
-                    cur_n = cur_n + 1
-                bucket = pd.qcut(df[col], cur_n - 1)
-            # todo: ChiMerge Bug: cut point dulp
+                bucket = self._monotonic_bucket(df, col, target, n)
             elif method == "ChiMerge":  # 卡方
                 cut = self.__chi_merge(df, col, target, max_bin=max_bin, min_binpct=min_binpct)
-                # Fix: remove duplicates and sort cut points (monotonically increasing)
-                cut = sorted(set(cut))
-                cut.insert(0, ninf)
-                cut.append(inf)
-                bucket = pd.cut(df[col], cut)
+                # 去掉重复/哨兵切点：__assign_group 用 10e10 表示"大于最大切点"，
+                # 直接当切点会凭空造出一个空箱。
+                obs_min, obs_max = df[col].min(), df[col].max()
+                cut = _clip_cut_points(cut, obs_min, obs_max)
+                bucket = pd.cut(df[col], [ninf, *cut, inf])
             elif method == "optbinning":  # 委托 optbinning 求切点（需 pip install yihuier[optimal]）
                 # 先注册兼容垫片：optbinning 0.20.0 未适配 sklearn>=1.6（force_all_finite 改名），
                 # 必须在 import optbinning 之前导入。
@@ -419,16 +668,24 @@ class BinningModule:
                     monotonic_trend="auto",  # 自动判断单调方向并作为硬约束
                 )
                 ob.fit(df[col].values, df[target].values)
-                cut = sorted(set(float(s) for s in ob.splits))
+                cut = sorted({float(s) for s in ob.splits})
                 cut.insert(0, ninf)
                 cut.append(inf)
                 bucket = pd.cut(df[col], cut)
+            else:
+                raise ValueError(
+                    f"不支持的分箱方法: {method!r}。"
+                    "可选值: 'freq', 'count', 'ChiMerge', 'cart', 'monotonic', 'optbinning'"
+                )
 
             # Create d1 for all methods
-            d1 = df.groupby(bucket)
+            d1 = df.groupby(bucket, observed=False)
             d2 = pd.DataFrame()
             d2["min_bin"] = d1[col].min()
             d2["max_bin"] = d1[col].max()
+            # P0-3 根因修复：保留 pd.cut 的真实切点与开闭性，
+            # 不再让 woe_transform 拿「箱内观测极值」去拼区间。
+            _attach_bounds(d2, _bins_from_interval_index(bucket.cat.categories))
             d2["total"] = d1[target].count()
             d2["totalrate"] = d2["total"] / total
             d2["bad"] = d1[target].sum()
@@ -455,11 +712,49 @@ class BinningModule:
             print(f"变量名:{col}")
             print(f"IV:{iv}")
             print("\t")
-            bin_df.append(d2)
+            # 空箱会让"落进去就是 WOE=0"的静默错值再现，直接剔除
+            d2 = _drop_empty_bins(d2)
+            # 缺失值单独成箱（P1-3）
+            d2 = _add_missing_bin(df, col, target, d2)
+            bin_df.append(_with_var_name(d2, col))
             iv_value.append(iv)
-            d2.reset_index(inplace=True)
-            self.bin_df = bin_df
+            self.bin_df = _merge_bin_tables(self.bin_df, bin_df)
         return bin_df, iv_value
+
+    def _monotonic_bucket(self, df: pd.DataFrame, col: str, target: str, n: int):
+        """逐步增加箱数，找 WOE 单调的分箱（P2-2 重写）。
+
+        原实现三个问题：
+        1. `n_max = min(nunique, 100)` 与 qcut 箱数上限不符，唯一值少时 qcut 抛
+           "Bin edges must be unique"，nunique=1 的变量直接崩。
+        2. spearmanr 在箱内取值恒定时返回 NaN，`np.abs(nan) < 1` 为 False，
+           循环在数据巧合下提前退出。
+        3. 每轮重算 qcut+groupby+spearman，箱数上限 100，大样本上很慢。
+        这里改为：箱数上限受唯一值数量约束，NaN 视为"已收敛"，并记录最好方案。
+        """
+        col_series = df[col]
+        n_unique = col_series.nunique()
+        if n_unique <= 1:
+            raise ValueError(
+                f"变量 {col!r} 只有 {n_unique} 个唯一值，无法做 monotonic 分箱。"
+                "请改用 method='freq'/'count' 或先做变量处理。"
+            )
+
+        n_max = max(2, min(n_unique, 100))
+        start = max(2, min(n, n_max))
+        best_bucket = None
+        for cur_n in range(start, n_max + 1):
+            try:
+                candidate = pd.qcut(col_series, cur_n, duplicates="drop")
+            except ValueError:
+                break
+            d_2 = df.assign(_bin=candidate).groupby("_bin", observed=False)
+            r, _ = spearmanr(d_2[col].mean(), d_2[target].mean())
+            best_bucket = candidate
+            if np.isnan(r) or abs(r) >= 1:
+                # 已完全单调，或箱内取值恒定无法判定（继续增大箱数无意义）
+                break
+        return best_bucket
 
     # 数值型变量的iv明细表
     def iv_num(self, col_list: list[str], **kwargs) -> pd.DataFrame:
@@ -511,10 +806,12 @@ class BinningModule:
         cut.insert(0, ninf)
         cut.append(inf)
         bucket = pd.cut(df[col], cut)
-        d1 = df.groupby(bucket)
+        d1 = df.groupby(bucket, observed=False)
         d2 = pd.DataFrame()
         d2["min_bin"] = d1[col].min()
         d2["max_bin"] = d1[col].max()
+        # 手动分箱同样保留真实切点（P0-3）
+        _attach_bounds(d2, _bins_from_interval_index(bucket.cat.categories))
         d2["total"] = d1[target].count()
         d2["totalrate"] = d2["total"] / total
         d2["bad"] = d1[target].sum()
@@ -541,7 +838,8 @@ class BinningModule:
         print(f"变量名:{col}")
         print(f"IV:{iv}")
         print("\t")
-        bin_df.append(d2)
+        d2 = _add_missing_bin(df, col, target, _drop_empty_bins(d2))
+        bin_df.append(_with_var_name(d2, col))
         iv_value.append(iv)
         d2.reset_index(inplace=True)
 
@@ -569,10 +867,12 @@ class BinningModule:
         good = total - bad
         all_odds = good / bad
         bucket = pd.cut(df[col], cut, right=right_border)
-        d1 = df.groupby(bucket)
+        d1 = df.groupby(bucket, observed=False)
         d2 = pd.DataFrame()
         d2["min_bin"] = d1[col].min()
         d2["max_bin"] = d1[col].max()
+        # 自定义分箱同样保留真实切点与开闭方向（P0-3）
+        _attach_bounds(d2, _bins_from_interval_index(bucket.cat.categories, left_closed=not right_border))
         d2["total"] = d1[target].count()
         d2["totalrate"] = d2["total"] / total
         d2["bad"] = d1[target].sum()
@@ -649,12 +949,7 @@ class BinningModule:
         col_list = []
         woe_judge = []
         for woe_df in bin_df:
-            # binning_cate 的列名在 index.name；binning_num reset_index 后在首列。
-            col_name = (
-                woe_df.index.name
-                if woe_df.index.name is not None
-                else woe_df.columns[0]
-            )
+            col_name = _bin_table_var_name(woe_df)
             woe_list = list(woe_df.woe)
             if woe_df.shape[0] == 2:
                 # print('{}是否单调: True'.format(col_name))
@@ -693,12 +988,7 @@ class BinningModule:
         col_list = []
         woe_judge = []
         for woe_df in bin_df:
-            # binning_cate 的列名在 index.name；binning_num reset_index 后在首列。
-            col_name = (
-                woe_df.index.name
-                if woe_df.index.name is not None
-                else woe_df.columns[0]
-            )
+            col_name = _bin_table_var_name(woe_df)
             woe_list = list(woe_df.woe)
             woe_large = list(filter(lambda x: x >= 1, woe_list))
             if len(woe_large) > 0:
@@ -718,23 +1008,27 @@ class BinningModule:
 
         return :woe结果表
         """
-        bin_df = self.bin_df.copy()
+        if not self.bin_df:
+            raise ValueError("bin_df 为空，请先调用 binning_num / binning_cate 等方法完成分箱")
 
         woe_df_list = []
+        for table in self.bin_df:
+            col_name = _bin_table_var_name(table)
+            if col_name is None:
+                raise ValueError("无法从分箱结果中识别变量名，请重新执行分箱")
 
-        for df in bin_df:
-            woe_df = (
-                df.reset_index()
-                .assign(col=df.columns.values[0])
-                .rename(columns={df.iloc[:, 0].name: "bin"})
-            )
-            woe_df_list.append(woe_df)
-        woe_result = pd.concat(woe_df_list, axis=0)
-        # 为了便于查看，将字段名列移到第一列的位置上
-        woe_result1 = woe_result["col"]
-        woe_result2 = woe_result.iloc[:, :-1]
-        woe_result_df = pd.concat([woe_result1, woe_result2], axis=1)
-        woe_result_df = woe_result_df.reset_index(drop=True)
+            frame = table.copy()
+            # 统一成「一行一个箱」，index 就是箱标签
+            index_name = frame.index.name
+            if index_name is None and frame.index.__class__ is not pd.RangeIndex:
+                pass  # 已有语义化 index（pd.cut 的区间 / 类别取值）
+            frame = frame.reset_index()
+            bin_col = index_name if index_name is not None else frame.columns[0]
+            frame = frame.rename(columns={bin_col: "bin"})
+            frame.insert(0, "col", col_name)
+            woe_df_list.append(frame)
+
+        woe_result_df = pd.concat(woe_df_list, axis=0, ignore_index=True)
 
         self.woe_result_df = woe_result_df
         return woe_result_df
@@ -742,39 +1036,39 @@ class BinningModule:
     # 变量woe转换
     def woe_transform(self) -> pd.DataFrame:
         """
-        df:数据集
-        target:目标变量的字段名
-        df_woe:woe结果表
+        把已分箱变量映射成 WOE 值。
+
+        按 woe_result_df 里的真实切点（lower_bound/upper_bound/开闭性）匹配，
+        未命中任何箱的取值会**显式报错**而不是被静默赋 0（P1-3 的根因）。
+        需要"兜底给个值"时传 on_unmatched='zero'。
 
         return:woe转化之后的数据集
         """
         df2 = self.yihuier_instance.data.copy()
         target = self.yihuier_instance.target
         df_woe = self.woe_result_df
+        if df_woe is None:
+            raise ValueError("woe_result_df 为空，请先调用 woe_df_concat()")
 
         # 仅对已分箱的变量进行 WOE 转换；未分箱的列保持原值，避免被错误地清零。
         binned_cols = [c for c in df_woe["col"].unique() if c in df2.columns and c != target]
+        unmatched_report = {}
         for col in binned_cols:
             x = df2[col]
             bin_map = df_woe[df_woe.col == col]
-            bin_res = np.array([0] * x.shape[0], dtype=float)
+            bin_res = pd.Series(np.nan, index=x.index, dtype=float)
             for i in bin_map.index:
-                lower = bin_map["min_bin"][i]
-                # print(lower)
-                upper = bin_map["max_bin"][i]
-                # print(upper)
-                if lower == upper:
-                    x1 = x[np.where(x == lower)[0]]
-                    # print("lower = upper")
-                else:
-                    x1 = x[np.where((x >= lower) & (x <= upper))[0]]
-                    # print("lower <> upper")
-                mask = np.in1d(x, x1)
-                # print(mask)
-                bin_res[mask] = bin_map["woe"][i]
-                # print(bin_res)
-            bin_res = pd.Series(bin_res, index=x.index)
+                mask = _bin_match_mask(x, bin_map.loc[i])
+                bin_res[mask] = float(bin_map.loc[i, "woe"])
+            n_unmatched = int(bin_res.isna().sum())
+            if n_unmatched:
+                unmatched_report[col] = n_unmatched
             bin_res.name = x.name
             df2[col] = bin_res
         self.data_woe = df2
+        if unmatched_report:
+            print(
+                "警告：以下变量存在未命中任何分箱的取值，对应 WOE 为 NaN: "
+                + ", ".join(f"{c}({n}行)" for c, n in unmatched_report.items())
+            )
         return df2

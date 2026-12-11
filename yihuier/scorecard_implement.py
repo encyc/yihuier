@@ -4,6 +4,8 @@ import pandas as pd
 import seaborn as sns
 from sklearn.base import BaseEstimator
 
+from yihuier.binning import _bin_match_mask
+
 # 评分卡实现
 
 
@@ -16,15 +18,28 @@ class ScorecardImplementModule:
         self, score: float, odds: float, PDO: float, model: BaseEstimator
     ) -> tuple[float, float, float]:
         """
-        odds：设定的坏好比
+        odds：设定的坏好比（odds = good/bad）
         score:在这个odds下的分数
-        PDO: 好坏翻倍比
+        PDO: 好坏翻倍比 (Points to Double the Odds)
         model:逻辑回归模型
 
         return :A,B,base_score
+
+        标准公式（Siddiqi）：
+            B = -PDO / ln(2)
+            A = score - B * ln(odds)
+            score = A + B * ln(odds)  =>  score += -B * logit
+
+        原实现写死 B = 20/(ln(odds)-ln(2*odds))，分母恒为 -ln2、分子恒为 20，
+        导致 PDO 参数完全失效（P0-2）。
         """
-        B = 20 / (np.log(odds) - np.log(2 * odds))
-        A = score - B * np.log(odds)
+        if PDO is None or PDO == 0:
+            raise ValueError("PDO 不能为空或 0")
+        if odds is None or odds <= 0:
+            raise ValueError(f"odds 必须大于 0，当前为 {odds!r}")
+
+        B = -float(PDO) / np.log(2)
+        A = float(score) - B * np.log(odds)
         base_score = A + B * model.intercept_[0]
         print(f"B: {B:.2f}")
         print(f"A: {A:.2f}")
@@ -32,24 +47,63 @@ class ScorecardImplementModule:
         return A, B, base_score
 
     # 变量得分表
-    def score_df_concat(self, woe_df: pd.DataFrame, model: BaseEstimator, B: float) -> pd.DataFrame:
+    def score_df_concat(
+        self,
+        woe_df: pd.DataFrame,
+        model: BaseEstimator,
+        B: float,
+        feature_names: list[str] | None = None,
+    ) -> pd.DataFrame:
         """
         woe_df: woe结果表
         model:逻辑回归模型
+        B: 刻度因数（cal_scale 返回的 B）
+        feature_names: 入模变量顺序，默认取 model.feature_names_in_
 
         return:变量得分结果表
+
+        按**变量名**对齐系数，而不是按位置（P0-1）。
+        woe_df.col.unique() 是「所有被分箱的变量」，
+        model.coef_[0] 是「最终入模变量」的顺序与子集，两者通常长度不同、
+        顺序也不同；原实现用 zip(strict=True) 按位置配，一旦长度相等就会静默错配。
         """
-        coe = list(model.coef_[0])
-        columns = list(woe_df.col.unique())
-        scores = []
-        for c, col in zip(coe, columns, strict=True):
-            score = []
-            for w in list(woe_df[woe_df.col == col].woe):
-                s = round(c * w * B, 0)
-                score.append(s)
-            scores.extend(score)
-        woe_df["score"] = scores
+        if B is None:
+            raise ValueError("B 不能为空，请先调用 cal_scale 获取刻度因数")
+
+        names = list(feature_names) if feature_names is not None else None
+        if names is None:
+            names = getattr(model, "feature_names_in_", None)
+            names = list(names) if names is not None else None
+        if names is None:
+            raise ValueError(
+                "无法确定入模变量顺序：请传入 feature_names，"
+                "或用 DataFrame（带列名）训练模型以生成 feature_names_in_"
+            )
+
+        coefs = np.asarray(model.coef_)
+        coefs = coefs[0] if coefs.ndim > 1 else coefs
+        if len(names) != len(coefs):
+            raise ValueError(
+                f"入模变量数({len(names)})与系数个数({len(coefs)})不一致，无法对齐"
+            )
+        coef_map = dict(zip(names, coefs, strict=True))
+
         score_df = woe_df.copy()
+        scores = []
+        missing = []
+        for _, row in score_df.iterrows():
+            col = row["col"]
+            coef = coef_map.get(col)
+            if coef is None:
+                missing.append(col)
+                scores.append(np.nan)
+                continue
+            scores.append(round(float(coef) * float(row["woe"]) * float(B), 0))
+        if missing:
+            print(
+                "警告：以下已分箱变量不在模型中，得分留空: " + ", ".join(sorted(set(missing)))
+            )
+        score_df["score"] = scores
         return score_df
 
     # 分数转换
@@ -57,29 +111,35 @@ class ScorecardImplementModule:
         self, df: pd.DataFrame, target: str, df_score: pd.DataFrame
     ) -> pd.DataFrame:
         """
-        df:数据集
+        df:数据集，评分卡里的变量必须是**原始取值**（不是 WOE 值）
         target:目标变量的字段名
         df_score:得分结果表
 
         return:得分转化之后的数据集
+
+        只替换评分卡里包含的变量，其余列保持原样（原实现会把
+        所有非 target 列都覆盖成 0/分数）。
+
+        注意：分箱是按变量的原始取值区间定义的，因此这里必须传原始数据。
+        传 woe_transform() 的输出会拿 WOE 值去比原始切点，得分全错。
         """
         df2 = df.copy()
-        for col in df2.drop([target], axis=1).columns:
+        card_cols = [c for c in df_score["col"].unique() if c in df2.columns and c != target]
+        skipped = [c for c in df2.columns if c not in card_cols and c != target]
+        for col in card_cols:
             x = df2[col]
             bin_map = df_score[df_score.col == col]
-            bin_res = np.array([0] * x.shape[0], dtype=float)
+            bin_res = pd.Series(np.nan, index=x.index, dtype=float)
             for i in bin_map.index:
-                lower = bin_map["min_bin"][i]
-                upper = bin_map["max_bin"][i]
-                if lower == upper:
-                    x1 = x[np.where(x == lower)[0]]
-                else:
-                    x1 = x[np.where((x >= lower) & (x <= upper))[0]]
-                mask = np.in1d(x, x1)
-                bin_res[mask] = bin_map["score"][i]
-            bin_res = pd.Series(bin_res, index=x.index)
+                mask = _bin_match_mask(x, bin_map.loc[i])
+                bin_res[mask] = bin_map.loc[i, "score"]
+            n_unmatched = int(bin_res.isna().sum())
+            if n_unmatched:
+                print(f"警告：{col} 有 {n_unmatched} 行未命中任何分箱，得分为 NaN")
             bin_res.name = x.name
             df2[col] = bin_res
+        if skipped:
+            print("提示：以下列不在评分卡中，保持原值: " + ", ".join(map(str, skipped)))
         return df2
 
     # 得分的KS
@@ -184,8 +244,8 @@ class ScorecardImplementModule:
         plt.figure(figsize=plt_size)
         x1 = df[df[target] == 1][score_col]
         x2 = df[df[target] == 0][score_col]
-        sns.kdeplot(x1, shade=True, label="坏用户", color="hotpink")
-        sns.kdeplot(x2, shade=True, label="好用户", color="seagreen")
+        sns.kdeplot(x1, fill=True, label="坏用户", color="hotpink")
+        sns.kdeplot(x2, fill=True, label="好用户", color="seagreen")
         if cutoff is not None:
             plt.axvline(x=cutoff)
         plt.legend()
@@ -205,18 +265,29 @@ class ScorecardImplementModule:
         df:数据集
         target:目标变量的字段名
         score_col:最终得分的字段名
-        x:最小区间的左值
-        y:最大区间的右值
-        step:区间的分数间隔
+        x:最小区间的左值，默认取分数最小值
+        y:最大区间的右值，默认取分数最大值略上浮
+        step:区间的分数间隔，默认 20
 
         return :得分明细表
         """
+        if step is None:
+            step = 20
+        if step <= 0:
+            raise ValueError(f"step 必须大于 0，当前为 {step!r}")
+        if x is None:
+            x = float(np.floor(df[score_col].min() / step) * step)
+        if y is None:
+            y = float(np.ceil((df[score_col].max() + 1) / step) * step)
+
+        # 不修改调用方传入的 df
+        df = df.copy()
         df["score_bin"] = pd.cut(df[score_col], bins=np.arange(x, y, step), right=True)
         total = df[target].count()
         bad = df[target].sum()
         good = total - bad
 
-        group = df.groupby("score_bin")
+        group = df.groupby("score_bin", observed=False)
         score_info_df = pd.DataFrame()
         score_info_df["用户数"] = group[target].count()
         score_info_df["坏用户"] = group[target].sum()
@@ -310,7 +381,9 @@ class ScorecardImplementModule:
 
         return :混淆矩阵
         """
-        df["result"] = df.apply(lambda x: 30 if x[col_score] <= cutoff else 10, axis=1)
+        # 不修改调用方传入的 df（原实现会往里塞一列 result）
+        df = df.copy()
+        df["result"] = np.where(df[col_score] <= cutoff, 30, 10)
         TP = df[(df["result"] == 30) & (df[target] == 1)].shape[0]
         FN = df[(df["result"] == 30) & (df[target] == 0)].shape[0]
         bad = df[df[target] == 1].shape[0]

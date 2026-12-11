@@ -38,6 +38,14 @@ class ScorecardMonitorModule:
 
         # 基于基准分布的分箱边界
         breakpoints = np.percentile(expected, np.arange(0, buckets + 1) / buckets * 100)
+        breakpoints = np.unique(breakpoints)
+        buckets = len(breakpoints) - 1
+        if buckets < 1:
+            raise ValueError("基准分布取值过于集中，无法构造 PSI 分箱")
+        # 首尾拉到 ±inf：np.histogram 会**静默丢弃**落在边界外的样本，
+        # 实际分布漂移越大丢得越多，PSI 反而看起来更稳（监控失效）。
+        breakpoints[0] = -np.inf
+        breakpoints[-1] = np.inf
 
         # 计算分箱计数
         expected_counts = np.histogram(expected, bins=breakpoints)[0]
@@ -55,8 +63,11 @@ class ScorecardMonitorModule:
         psi_values = (actual_pct - expected_pct) * np.log(actual_pct / expected_pct)
 
         if return_detail:
+            def _fmt(value):
+                return "-inf" if np.isneginf(value) else ("inf" if np.isposinf(value) else f"{value:.2f}")
+
             psi_df = pd.DataFrame({
-                '分箱': [f"{breakpoints[i]:.2f}-{breakpoints[i+1]:.2f}" for i in range(buckets)],
+                '分箱': [f"{_fmt(breakpoints[i])}-{_fmt(breakpoints[i+1])}" for i in range(buckets)],
                 '基准样本数': expected_counts,
                 '基准占比': expected_pct.round(4),
                 '对比样本数': actual_counts,
@@ -192,11 +203,20 @@ class ScorecardMonitorModule:
             .assign(pct=lambda x: x[id_col] / x[id_col].sum())
             .rename(columns={id_col: "线上样本户数", "pct": "线上户数占比"})
         )
-        score_compare = pd.merge(model_score_group, online_score_group, on="score_bin", how="inner")
+        # outer merge：只出现在建模样本或只出现在线上样本的箱必须保留，
+        # 用 inner 会把这些箱丢掉，PSI 被系统性地低估。
+        score_compare = pd.merge(
+            model_score_group, online_score_group, on="score_bin", how="outer"
+        ).sort_values("score_bin").reset_index(drop=True)
+        score_compare[["建模样本户数", "线上样本户数"]] = score_compare[
+            ["建模样本户数", "线上样本户数"]
+        ].fillna(0)
         score_compare["占比差异"] = score_compare["线上户数占比"] - score_compare["建模户数占比"]
-        score_compare["占比权重"] = np.log(
-            score_compare["线上户数占比"] / score_compare["建模户数占比"]
-        )
+        # 一侧为 0 时 log 会得到 ±inf，用极小值兜底并显式提示
+        eps = 1e-6
+        model_pct = score_compare["建模户数占比"].fillna(0).clip(lower=eps)
+        online_pct = score_compare["线上户数占比"].fillna(0).clip(lower=eps)
+        score_compare["占比权重"] = np.log(online_pct / model_pct)
         score_compare["Index"] = score_compare["占比差异"] * score_compare["占比权重"]
         score_compare["PSI"] = score_compare["Index"].sum()
         return score_compare
@@ -237,20 +257,47 @@ class ScorecardMonitorModule:
 
         return :变量的稳定性分析表
         """
-        model_var_group = (
-            score_result.loc[score_result.col == var, ["bin", "total", "totalrate", "score"]]
-            .reset_index(drop=True)
-            .rename(columns={"total": "建模用户数", "totalrate": "建模用户占比", "score": "得分"})
+        from yihuier.binning import _bin_match_mask
+
+        df = df.copy()
+        # 这里分析的是变量 var 的稳定性，必须按 var 的取值分箱；
+        # 原实现用 score_col 分箱，var 与 score 量纲不同 → merge 后几乎全空。
+        df["bin"] = pd.cut(df[var], bins=bins)
+        df["bin"] = df["bin"].astype(str)
+
+        model_rows = score_result.loc[score_result.col == var].reset_index(drop=True)
+        if model_rows.empty:
+            raise ValueError(f"score_result 中没有变量 {var!r} 的分箱结果")
+
+        # 用建模侧的**真实切点**给线上样本归类，再按同一个 bin 标签对齐。
+        # 直接 merge pd.cut 的 Interval 与建模表里的字符串标签永远匹配不上。
+        assigned = pd.Series(pd.NA, index=df.index, dtype=object)
+        for i in model_rows.index:
+            row = model_rows.loc[i]
+            if "lower_bound" in model_rows.columns and row.get("bin_kind", "num") != "missing":
+                mask = _bin_match_mask(df[var], row)
+            else:
+                mask = pd.Series(False, index=df.index)
+            assigned[mask] = str(row["bin"])
+        df["bin"] = assigned
+
+        model_var_group = model_rows[["bin", "total", "totalrate", "score"]].rename(
+            columns={"total": "建模用户数", "totalrate": "建模用户占比", "score": "得分"}
         )
-        df["bin"] = pd.cut(df[score_col], bins=bins)
+        model_var_group["bin"] = model_var_group["bin"].astype(str)
+
         online_var_group = (
-            df.groupby("bin", as_index=False)[id_col]
+            df.dropna(subset=["bin"])
+            .groupby("bin", as_index=False)[id_col]
             .count()
             .assign(pct=lambda x: x[id_col] / x[id_col].sum())
             .rename(columns={id_col: "线上用户数", "pct": "线上用户占比"})
         )
-        var_stable_df = pd.merge(model_var_group, online_var_group, on="bin", how="inner")
-        var_stable_df = var_stable_df.iloc[:, [0, 3, 1, 2, 4, 5]]
+        # outer：只在线上出现的箱也要暴露出来，否则稳定性分析看不到漂移
+        var_stable_df = pd.merge(model_var_group, online_var_group, on="bin", how="outer")
+        var_stable_df = var_stable_df[[
+            "bin", "得分", "建模用户数", "建模用户占比", "线上用户数", "线上用户占比"
+        ]]
         var_stable_df["得分"] = var_stable_df["得分"].astype("int64")
         var_stable_df["建模样本权重"] = np.abs(
             var_stable_df["得分"] * var_stable_df["建模用户占比"]
